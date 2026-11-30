@@ -4178,7 +4178,7 @@ function renderSlideHtmlBase(spec) {
     }
     case "imagem": {
       return '<div class="pv-slide">' + pvHeaderBar(spec.titulo) +
-        '<div class="pv-body" style="display:flex;align-items:center;justify-content:center;top:14.5%;bottom:6%;">' +
+        '<div class="pv-body" style="display:flex;align-items:center;justify-content:center;top:15.6%;bottom:20%;">' +
         '<img src="' + spec.dataUrl + '" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:0.4cqw;box-shadow:0 0.2cqw 0.8cqw rgba(0,0,0,0.12);">' +
         "</div></div>";
     }

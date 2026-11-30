@@ -1160,8 +1160,8 @@ def _add_picture_fit(slide, data_url, img_w=None, img_h=None):
     if not w_px or not h_px:
         w_px, h_px = 1600, 900
 
-    box_x, box_y = 1.3, 1.85
-    box_w, box_h = 17.4, 7.6
+    box_x, box_y = 1.3, 1.75
+    box_w, box_h = 17.4, 7.25
     escala = min(box_w / w_px, box_h / h_px)
     w_in = w_px * escala
     h_in = h_px * escala
