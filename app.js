@@ -183,8 +183,47 @@ function fmtBRL(n, withSymbol) {
 
 /* ===================== PARSER: Relatório 11A ===================== */
 /* Linhas = categorias (coluna A), colunas seguintes = meses.
-   Mantém consciência de seção (Receitas / Despesas) pra resolver rótulos
-   duplicados como "Agua e esgoto" e "Caixa Pequeno". */
+   Tolera variações nos cabeçalhos de mês ("Dez/2025", "Dez/25", "12/2025", "Dezembro/2025",
+   "dez-2025", "2025-12" ou data numérica do Excel) e prefixos/variações nos rótulos. */
+function normalizarCabecalhoMes11A(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "number" && v > 30000 && v < 80000) {
+    const dt = new Date(Math.round((v - 25569) * 86400 * 1000));
+    if (!isNaN(dt.getTime())) {
+      const nomes = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+      return nomes[dt.getUTCMonth()] + "/" + dt.getUTCFullYear();
+    }
+  }
+  const s = String(v).trim();
+  if (!s) return null;
+  const semAc = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const nomes = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+  const mapaMes = {
+    jan: 0, janeiro: 0, fev: 1, fevereiro: 1, mar: 2, marco: 2, abr: 3, abril: 3,
+    mai: 4, maio: 4, jun: 5, junho: 5, jul: 6, julho: 6, ago: 7, agosto: 7,
+    set: 8, setembro: 8, out: 9, outubro: 9, nov: 10, novembro: 10, dez: 11, dezembro: 11,
+  };
+  let m = /^([A-Za-z]{3,9})\s*[\/\-\.]\s*(\d{2}|\d{4})$/.exec(semAc);
+  if (m && mapaMes[m[1].toLowerCase()] !== undefined) {
+    const ano = m[2].length === 2 ? "20" + m[2] : m[2];
+    return nomes[mapaMes[m[1].toLowerCase()]] + "/" + ano;
+  }
+  m = /^(\d{1,2})\s*[\/\-]\s*(\d{2}|\d{4})$/.exec(semAc);
+  if (m) {
+    const mes = parseInt(m[1], 10);
+    if (mes >= 1 && mes <= 12) {
+      const ano = m[2].length === 2 ? "20" + m[2] : m[2];
+      return nomes[mes - 1] + "/" + ano;
+    }
+  }
+  m = /^(\d{4})\s*[\/\-]\s*(\d{1,2})(?:[\/\-]\d{1,2})?$/.exec(semAc);
+  if (m) {
+    const mes = parseInt(m[2], 10);
+    if (mes >= 1 && mes <= 12) return nomes[mes - 1] + "/" + m[1];
+  }
+  return null;
+}
+
 function parse11A(workbook) {
   const sheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[sheetName];
@@ -194,13 +233,13 @@ function parse11A(workbook) {
 
   let headerRowIdx = -1;
   let months = [];
-  const monthRe = /^[A-Za-zçÇ]{3}\/\d{4}$/;
-  for (let i = 0; i < Math.min(rows.length, 12); i++) {
-    const r = rows[i];
-    const found = r.filter((c) => typeof c === "string" && monthRe.test(c.trim()));
+  for (let i = 0; i < Math.min(rows.length, 25); i++) {
+    const r = rows[i] || [];
+    const norm = r.map((c, idx) => (idx === 0 ? null : normalizarCabecalhoMes11A(c)));
+    const found = norm.filter(Boolean);
     if (found.length >= 2) {
       headerRowIdx = i;
-      months = r.map((c) => (typeof c === "string" ? c.trim() : null));
+      months = norm;
       break;
     }
   }
@@ -210,7 +249,7 @@ function parse11A(workbook) {
 
   const monthCols = [];
   for (let c = 1; c < months.length; c++) {
-    if (months[c] && monthRe.test(months[c])) monthCols.push(c);
+    if (months[c]) monthCols.push(c);
   }
   const monthsClean = monthCols.map((c) => months[c]);
   const nMeses = monthsClean.length;
@@ -224,36 +263,37 @@ function parse11A(workbook) {
   function normLabel(x) { return String(x || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim(); }
 
   for (let i = headerRowIdx + 1; i < rows.length; i++) {
-    const r = rows[i];
+    const r = rows[i] || [];
     const label = r[0];
     if (label === null || label === undefined || String(label).trim() === "") continue;
     const labelTrim = String(label).trim();
+    const labelSemCod = labelTrim.replace(/^\d+(?:\.\d+)*\s*[-–.)]?\s*/, "").trim() || labelTrim;
 
-    if (/^receitas$/i.test(labelTrim)) { section = "receitas"; grupoAtual = null; continue; }
-    if (/^despesas$/i.test(labelTrim)) { section = "despesas"; grupoAtual = null; continue; }
-    if (/^mov\.?\s*l[íi]quido/i.test(labelTrim)) { section = null; grupoAtual = null; continue; }
+    if (/^receitas?$/i.test(labelSemCod)) { section = "receitas"; grupoAtual = null; continue; }
+    if (/^despesas?$/i.test(labelSemCod)) { section = "despesas"; grupoAtual = null; continue; }
+    if (/^mov\.?\s*l[íi]quido/i.test(labelSemCod)) { section = null; grupoAtual = null; continue; }
 
     const vals = monthCols.map((c) => parseBRNumber(r[c]));
     const todosVazios = vals.every((v) => v === null || v === undefined);
 
-    if (/^saldo (anterior|final)$/i.test(labelTrim)) {
-      rootRows[/^saldo anterior$/i.test(labelTrim) ? "Saldo anterior" : "Saldo Final"] = vals;
+    if (/^saldo\s*(anterior|inicial|final|atual)$/i.test(labelSemCod)) {
+      rootRows[/anterior|inicial/i.test(labelSemCod) ? "Saldo anterior" : "Saldo Final"] = vals;
       continue;
     }
 
     if (section === null) {
-      rootRows[labelTrim] = vals;
+      rootRows[labelSemCod] = vals;
       continue;
     }
 
-    if (/^total de (receitas|despesas)$/i.test(labelTrim)) {
-      data[section + ":" + (/receitas/i.test(labelTrim) ? "Total de Receitas" : "Total de Despesas")] = vals;
+    if (/^total\s*(de|das)?\s*(receitas?|despesas?)$/i.test(labelSemCod)) {
+      data[section + ":" + (/receita/i.test(labelSemCod) ? "Total de Receitas" : "Total de Despesas")] = vals;
       grupoAtual = null;
       continue;
     }
 
-    // Linha de subtotal de grupo (ex: "Total de Com Pessoal")
-    if (/^total de /i.test(labelTrim)) {
+    // Linha de subtotal de grupo (ex: "Total de Com Pessoal", "Total Com Pessoal", "Sub-total Pessoal")
+    if (/^(total|sub-?total)\s+(de\s+|do\s+|da\s+)?/i.test(labelSemCod)) {
       if (grupoAtual) {
         grupoAtual.valores = vals.map((v) => v || 0);
         grupoAtual = null;
@@ -265,7 +305,7 @@ function parse11A(workbook) {
     if (todosVazios) {
       grupoAtual = {
         conta: (section === "receitas" ? "1." : "2.") + (contasPlano.length + 1),
-        nome: labelTrim,
+        nome: labelSemCod,
         nivel: 0,
         natureza: "0",
         secao: section,
@@ -275,7 +315,7 @@ function parse11A(workbook) {
       continue;
     }
 
-    const key = section + ":" + labelTrim;
+    const key = section + ":" + labelSemCod;
     data[key] = vals;
 
     const valsNum = vals.map((v) => v || 0);
@@ -284,7 +324,7 @@ function parse11A(workbook) {
     }
     contasPlano.push({
       conta: (grupoAtual ? grupoAtual.conta + "." : (section === "receitas" ? "1." : "2.")) + (contasPlano.length + 1),
-      nome: labelTrim,
+      nome: labelSemCod,
       nivel: grupoAtual ? 1 : 0,
       natureza: section === "receitas" ? "1" : "2",
       secao: section,
@@ -326,45 +366,64 @@ function parse11A(workbook) {
     saldoFinal: rootRows["Saldo Final"] || new Array(nMeses).fill(null),
     totalReceitas,
     totalDespesas,
-    energiaEletrica: getSeries("despesas", "Energia Elétrica"),
+    energiaEletrica: getSeries("despesas", "Energia Elétrica", "Energia", "Luz e Força", "Luz"),
     aguaEsgotoDespesa: getSeries("despesas", "Agua e esgoto", "Agua/Esgoto", "Água"),
     categoriasDetalhadas,
   };
 }
 
 /* ===================== PARSER: Previsão Orçamentária ===================== */
-// Lê a planilha sem depender de posição fixa: acha a linha de cabeçalho (Atual/Previsto) e as
-// colunas por texto, grupos por numeração/itens, e os blocos de rateio por título + linha "Fração".
+// Lê a planilha tolerando diferenças de layout, nomes de colunas, prefixos numéricos nos grupos,
+// sub-totais com nomes variados e tabelas de rateio empilhadas, lado a lado ou com nomes alternativos.
 function prevNorm(v) {
-  return String(v === null || v === undefined ? "" : v).trim();
+  return String(v === null || v === undefined ? "" : v).replace(/\s+/g, " ").trim();
 }
 function prevHeaderInfo(rows) {
-  for (let i = 0; i < Math.min(rows.length, 15); i++) {
+  const reDesc = /^(descri[çc][ãa]o|discrimina[çc][ãa]o|item|conta|rubrica|categoria|especifica[çc][ãa]o|hist[óo]rico)\b/i;
+  const reAtual = /^(valor\s+)?atual\b|^or[çc]ado\s+atual\b|^cota\s+atual\b|^vigente\b|^anterior\b/i;
+  const rePrev = /^(valor\s+)?(previs[ãa]o|previsto)\b|^or[çc]ado(\s+novo|\s+previsto|\s+\d{4})?\b|^proposta\b|^novo\s+valor\b|^futuro\b/i;
+
+  for (let i = 0; i < Math.min(rows.length, 25); i++) {
     const r = rows[i] || [];
-    let atual = -1, previsto = -1, desc = -1;
+    let atual = -1, previsto = -1, desc = -1, realizado = -1;
+    const anosCols = [];
     for (let c = 0; c < r.length; c++) {
       const t = prevNorm(r[c]);
-      if (/^atual$/i.test(t) && atual < 0) atual = c;
-      else if (/^previs[ãa]o$|^previsto$/i.test(t) && previsto < 0) previsto = c;
-      else if (/^descri[çc][ãa]o$/i.test(t) && desc < 0) desc = c;
+      if (!t) continue;
+      if (reDesc.test(t) && desc < 0) desc = c;
+      else if (reAtual.test(t) && atual < 0) atual = c;
+      else if (rePrev.test(t) && previsto < 0) previsto = c;
+      else if (/^realizado\b/i.test(t) && realizado < 0) realizado = c;
+      else if (/^(20\d{2}|19\d{2})$/.test(t)) anosCols.push({ c, ano: parseInt(t, 10) });
     }
-    if (previsto >= 0) return { row: i, atual, previsto, desc: desc >= 0 ? desc : 1 };
+    if (atual < 0 && realizado >= 0 && previsto >= 0) atual = realizado;
+    if (previsto >= 0) {
+      if (desc < 0) {
+        const lim = atual >= 0 ? Math.min(atual, previsto) : previsto;
+        for (let c = 0; c < lim; c++) {
+          if (prevNorm(r[c]) && !/^(cod|c[óo]d|item|#)$/i.test(prevNorm(r[c]))) { desc = c; break; }
+        }
+      }
+      return { row: i, atual, previsto, desc: desc >= 0 ? desc : 1 };
+    }
+    if (anosCols.length >= 2 && desc >= 0) {
+      const validos = anosCols.filter((x) => x.c > desc);
+      if (validos.length >= 2) {
+        return { row: i, atual: validos[0].c, previsto: validos[1].c, desc };
+      }
+    }
   }
   return null;
 }
-// Modelo de 3 colunas: Previsto (última previsão aprovada), Realizado e Futuro (nova previsão).
-//  - cabeçalhos "Previsto" + "Realizado" [+ "Futuro"]  => papéis literais (sem Futuro: Futuro = Realizado);
-//  - cabeçalhos "Última previsão" + "Atual" + "Previsto" => previsto, realizado e futuro respectivamente.
-// Qualquer outra combinação (ex.: só "Atual"/"Previsto") é o modelo antigo, tratado pelo parsePrevisao.
 function cabecalho3Col(rows) {
-  for (let i = 0; i < Math.min(rows.length, 15); i++) {
+  for (let i = 0; i < Math.min(rows.length, 25); i++) {
     const r = rows[i] || [];
     const achados = {};
     let desc = -1;
     for (let c = 0; c < r.length; c++) {
       const t = prevNorm(r[c]);
-      if (/^descri[çc][ãa]o$/i.test(t) && desc < 0) desc = c;
-      else if (/^[úu]ltima previs[ãa]o$/i.test(t) && achados.ultima === undefined) achados.ultima = c;
+      if (/^(descri[çc][ãa]o|discrimina[çc][ãa]o|item|conta|rubrica|categoria)\b/i.test(t) && desc < 0) desc = c;
+      else if (/^[úu]ltima\s+previs[ãa]o$/i.test(t) && achados.ultima === undefined) achados.ultima = c;
       else if (/^atual$/i.test(t) && achados.atual === undefined) achados.atual = c;
       else if (/^previsto$|^previs[ãa]o$/i.test(t) && achados.previsto === undefined) achados.previsto = c;
       else if (/^realizado$/i.test(t) && achados.realizado === undefined) achados.realizado = c;
@@ -382,10 +441,6 @@ function abaEh3Col(wb, nome) {
   return !!cabecalho3Col(rows);
 }
 const fmtNumPO = (n) => n.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-// Lê uma aba de 3 colunas e PREENCHE a tabela manual: grupos, itens, sub-totais, totais e percentuais (6% da inadimplência,
-// 5% do fundo de reserva...). Futuro vem da planilha quando preenchido; vazio/ausente => Futuro = Realizado (sugestão editável).
-// Percentuais lidos sem fórmula (PDF): descobre se o valor de cada coluna é "% x total anterior" ou "por dentro" (total x %/(1-%));
-// se nenhum bater, o valor fica fixo (como veio no arquivo).
 function poInferirModos() {
   const calc = poCalcular();
   let ult = null;
@@ -421,36 +476,35 @@ function poImportar3Col(wb, nomeAba) {
     const r = rows[i] || [];
     const label = prevNorm(r[h.desc]);
     if (!label) continue;
-    if (/^rateio\b/i.test(label) || /^previs[ãa]o\b.*(-|rateio)/i.test(label) || /^previs[ãa]o de rateio/i.test(label)) break;
+    if (/^rateio\b|^novo\s+rateio\b|^simula[çc][ãa]o.*rateio|^previs[ãa]o\b|^cota\s+condominial\b/i.test(label)) break;
     const vals = cols.map((c) => (c >= 0 ? r[c] : null));
     const semValor = vals.every(vazio);
     const colA = r[0];
     let calc = r[h.desc + 1];
-    if (typeof calc !== "number") { // PDF/colunas deslocadas: procura o percentual entre a descrição e a 1ª coluna de valor
+    if (typeof calc !== "number") {
       const primeira = Math.min(...cols.filter((c) => c >= 0));
       for (let c = h.desc + 1; c < primeira; c++) if (typeof r[c] === "number" && r[c] > 0 && r[c] < 1) { calc = r[c]; break; }
     }
-    const ehCodGrupo = (typeof colA === "number" && Number.isInteger(colA)) || /^\d+$/.test(prevNorm(colA));
+    const ehCodGrupo = (typeof colA === "number" && Number.isInteger(colA)) || /^\d+[.)]?$/.test(prevNorm(colA));
+    const prefixoNoLabel = /^\d+\s*[-–.)]\s*\S+/.test(label) && !/^\d+[\.\-]\d+/.test(label);
     let prox = false;
     for (let j = i + 1; j < Math.min(i + 3, rows.length); j++) {
       if (!vazio((rows[j] || [])[h.desc])) {
-        // a linha seguinte é item numerado (1.1) OU tem valores (ex.: "FUNDO DE RESERVA" sem código, seguido do 5%): esta é um cabeçalho de grupo
-        prox = /^\d+\.\d+/.test(prevNorm((rows[j] || [])[0])) || (!/^sub-?total$|^total/i.test(prevNorm((rows[j] || [])[h.desc])) && cols.some((c) => c >= 0 && !vazio((rows[j] || [])[c])));
+        prox = /^\d+[\.\-]\d+/.test(prevNorm((rows[j] || [])[0])) || (!/^(sub[\s\-]*total|total)/i.test(prevNorm((rows[j] || [])[h.desc])) && cols.some((c) => c >= 0 && !vazio((rows[j] || [])[c])));
         break;
       }
     }
-    if (semValor && label.length > 2 && !/^sub-?total$|^total/i.test(label) && (ehCodGrupo || (vazio(colA) && prox))) {
-      linhas.push({ tipo: "grupo", nome: label, vals: [] }); grupoAberto = true;
+    if (semValor && label.length > 2 && !/^(sub[\s\-]*total|total)/i.test(label) && (ehCodGrupo || prefixoNoLabel || (vazio(colA) && prox))) {
+      const nomeG = label.replace(/^\d+\s*[-–.)]\s*/, "").trim() || label;
+      linhas.push({ tipo: "grupo", nome: nomeG, vals: [] }); grupoAberto = true;
       if (cUnid >= 0 && !unidades && typeof r[cUnid] === "number") unidades = String(r[cUnid]);
       continue;
     }
-    if (/^sub-?total$/i.test(label)) { linhas.push({ tipo: grupoAberto ? "subtotal" : "total", nome: "Sub-Total", vals: [] }); grupoAberto = false; continue; }
+    if (/^(sub[\s\-]*total|total\s+do\s+grupo)$/i.test(label)) { linhas.push({ tipo: grupoAberto ? "subtotal" : "total", nome: "Sub-Total", vals: [] }); grupoAberto = false; continue; }
     if (/^total\b/i.test(label)) { linhas.push({ tipo: "total", nome: label.replace(/\s+/g, " "), vals: [] }); grupoAberto = false; continue; }
     if (semValor) continue;
-    // percentual: coluna "Descrição p/ Cálculo" numérica (0..1) e os valores calculados a partir dela (ex.: =F53*C56)
     const refC = new RegExp("\\$?C\\$?" + (i + 1) + "\\b");
     const semFormulas = cols.every((c) => !formula(i, c));
-    // com fórmula: referência à célula C da linha; sem fórmulas (PDF/valores): coluna C numérica (0..1) = percentual, modo inferido depois
     const usaPct = typeof calc === "number" && calc > 0 && calc < 1 && (cols.some((c) => refC.test(formula(i, c))) || semFormulas);
     if (usaPct) {
       let faixa = null;
@@ -463,7 +517,7 @@ function poImportar3Col(wb, nomeAba) {
         else if (/\*\s*100\s*\/\s*\d/.test(f)) { modos.push("dentro"); fixos.push(""); }
         else { modos.push("sobre"); fixos.push(""); }
       });
-      if (cols[2] < 0) { modos[2] = modos[1]; fixos[2] = fixos[1]; } // sem coluna Futuro na planilha: segue a regra do Realizado
+      if (cols[2] < 0) { modos[2] = modos[1]; fixos[2] = fixos[1]; }
       linhas.push({ tipo: "percentual", nome: label.replace(/\s+/g, " "), pct: String(Math.round(calc * 10000) / 100).replace(".", ","), modos, fixos, faixaSheet: faixa, vals: [], srow: i + 1, sem_formula: semFormulas });
       continue;
     }
@@ -478,12 +532,10 @@ function poImportar3Col(wb, nomeAba) {
   PO_MANUAL.usado = true; PO_MANUAL.importado = true;
   poGarantirIds();
   poInferirModos();
-  // percentual sobre um intervalo de itens (ex.: SUM(F30:F32)*C33): traduz as linhas da planilha para os ids das linhas importadas
   linhas.forEach((l) => {
     if (!l.faixaSheet) return;
     l.baseIds = linhas.filter((x) => x.tipo === "item" && x.srow >= l.faixaSheet[0] && x.srow <= l.faixaSheet[1]).map((x) => x.id);
   });
-  // Rateio vinculado: Cota = último total antes do fundo de reserva; Fundo = sub-total do grupo do fundo; ÷ unidades
   const iFundo = linhas.findIndex((l) => (l.tipo === "grupo" || l.tipo === "percentual") && /fundo/i.test(l.nome));
   let iCota = -1, iFundoSub = -1;
   if (iFundo >= 0) {
@@ -506,24 +558,21 @@ function poImportar3Col(wb, nomeAba) {
   return { itens: linhas.filter((l) => l.tipo === "item").length, temFuturoPreenchido, rateioVinculado: iCota >= 0 && iFundoSub >= 0, unidades };
 }
 
-// Abas da planilha que têm tabela de previsão (cabeçalho Atual/Previsto), com o condomínio do título (célula A1).
 function listarAbasPrevisao(workbook) {
   return workbook.SheetNames.map((n) => {
     const rows = XLSX.utils.sheet_to_json(workbook.Sheets[n], { header: 1, raw: true, defval: null });
     const h = prevHeaderInfo(rows) || cabecalho3Col(rows);
     const a1 = rows[0] && rows[0][0] ? String(rows[0][0]) : "";
     const m = a1.split(/[-–]/);
-    const cond = /previs[ãa]o or[çc]ament/i.test(a1) && m.length > 1 ? m.slice(1).join("-").trim() : "";
+    const cond = /previs[ãa]o\s+or[çc]ament/i.test(a1) && m.length > 1 ? m.slice(1).join("-").trim() : "";
     return { nome: n, valida: !!h, condominio: cond, tres: !!cabecalho3Col(rows) };
   });
 }
-// Aba usada: 1) a aba ATIVA do arquivo (a que estava selecionada ao salvar), se tiver previsão;
-// 2) senão a regra por nome/colunas (período no nome, Atual+Previsto, não ser "ATUAL", a mais à direita).
 function pickPrevisaoSheet(workbook) {
   const names = workbook.SheetNames;
   if (names.length === 1) return names[0];
   const abas = listarAbasPrevisao(workbook);
-  const wbv = workbook.Workbook && workbook.Workbook.WBView && workbook.Workbook.WBView[0]; // SheetJS guarda a aba ativa aqui
+  const wbv = workbook.Workbook && workbook.Workbook.WBView && workbook.Workbook.WBView[0];
   const idx = wbv ? Number(wbv.activeTab) : undefined;
   if (typeof idx === "number" && !isNaN(idx) && abas[idx] && abas[idx].valida) return abas[idx].nome;
   const info = names.map((n, i) => {
@@ -552,45 +601,33 @@ function parsePrevisao(workbook, abaEscolhida) {
   const itensCompletos = [];
   let totalDespesasAtual = null, totalDespesasPrevisto = null;
   let condominioNome = null;
+  let unidadesCabecalho = null;
 
-  for (let i = 0; i < Math.min(rows.length, 3); i++) {
+  const hdrRow = rows[hdr.row] || [];
+  const cUnidCab = hdrRow.findIndex((x) => /^unid/i.test(prevNorm(x)));
+
+  for (let i = 0; i < Math.min(rows.length, 4); i++) {
     for (const c0 of rows[i] || []) {
-      if (typeof c0 === "string" && /previs[ãa]o or[çc]ament/i.test(c0)) {
+      if (typeof c0 === "string" && /previs[ãa]o\s+or[çc]ament/i.test(c0)) {
         const m = c0.split(/[-–]/);
         if (m.length > 1) condominioNome = m.slice(1).join("-").trim();
       }
     }
   }
 
-  const isRateioTitulo = (t) => /^rateio\b/i.test(t) || /^previs[ãa]o\b.*(-|rateio)/i.test(t);
-  const codigoGrupo = (v) => (typeof v === "number" && Number.isInteger(v)) || /^\d+$/.test(prevNorm(v));
-  const codigoItem = (v) => /^\d+\.\d+/.test(prevNorm(v));
+  const ehTituloRateio = (t) => /^rateio\b|^novo\s+rateio\b|^simula[çc][ãa]o.*rateio|^previs[ãa]o\b|^cota\s+condominial\b|^cota\s+atual\b|^composi[çc][ãa]o.*(cota|rateio)/i.test(t);
+  const codigoGrupo = (v) => (typeof v === "number" && Number.isInteger(v)) || /^\d+[.)]?$/.test(prevNorm(v));
+  const codigoItem = (v) => /^\d+[\.\-]\d+/.test(prevNorm(v));
 
   let currentGroupLabel = null;
   let fimItens = false;
 
-  for (let i = hdr.row + 1; i < rows.length && !fimItens; i++) {
-    const r = rows[i] || [];
-    const labelRaw = cell(r, cDesc);
-    if (vazio(labelRaw)) continue;
-    const label = prevNorm(labelRaw);
-    const colA = r[0];
-    const colE = cell(r, cAtual), colF = cell(r, cPrev);
-    const semValor = vazio(colE) && vazio(colF);
-
-    if (isRateioTitulo(label)) break;
-
-    // próxima linha preenchida: se for item numerado (1.1, 2.3...), esta linha é um cabeçalho de grupo
-    let proxCodigo = false;
-    for (let j = i + 1; j < Math.min(i + 3, rows.length); j++) {
-      if (!vazio(cell(rows[j], cDesc))) { proxCodigo = codigoItem((rows[j] || [])[0]); break; }
-    }
-    const isGroupHeader = semValor && label.length > 2 && !/^sub-?total$|^total/i.test(label) &&
-      (codigoGrupo(colA) || (vazio(colA) && proxCodigo));
-    if (isGroupHeader) { currentGroupLabel = label; itensCompletos.push({ tipo: "grupo", nome: label }); continue; }
-
-    function sufixoCalculo(rowArr, colD) {
-      const calc = rowArr[colD + 1];
+  // Varre todas as colunas entre cDesc e a primeira coluna de valor em busca de % ou texto auxiliar (ex: "5%" do ISS)
+  function sufixoCalculo(rowArr) {
+    const valsCols = [cAtual, cPrev].filter((c) => c >= 0);
+    const limDir = valsCols.length ? Math.min(...valsCols) : rowArr.length;
+    for (let c = cDesc + 1; c < limDir; c++) {
+      const calc = rowArr[c];
       if (typeof calc === "number" && calc > 0 && calc < 1) {
         return " (" + String(Math.round(calc * 10000) / 100).replace(".", ",") + "%)";
       }
@@ -598,50 +635,119 @@ function parsePrevisao(workbook, abaEscolhida) {
         const txt = calc.trim().replace(/\s+/g, " ");
         return /^\(.*\)$/.test(txt) ? " " + txt : " (" + txt + ")";
       }
-      return "";
+    }
+    return "";
+  }
+
+  function limparNomeGrupo(lbl) {
+    const m = /^\d+\s*[-–.)]\s*(.{3,})$/.exec(lbl);
+    return m ? m[1].trim() : lbl;
+  }
+
+  const reSubTotal = /^(sub[\s\-]*total|total\s+do\s+grupo|total\s+categoria)\b/i;
+  const reTotalPag = /^total\s*(de\s+|dos\s+|das\s+)?(pagamentos?|despesas?\s+ordin[áa]rias?|operacional)\b/i;
+  const reGarant = /^(garantidora|inadimpl[êe]ncia|taxa\s+garantidora|cobertura\s+garantidora)\b/i;
+  const reFundo = /^fundo\s*(de\s+)?reserva\b/i;
+  const reTotalGeral = /^total\s*(de\s+|das\s+|dos\s+)?(despesas?|geral|or[çc]amento|previs[ãa]o)\b/i;
+
+  for (let i = hdr.row + 1; i < rows.length && !fimItens; i++) {
+    const r = rows[i] || [];
+    const labelRaw = cell(r, cDesc);
+    if (vazio(labelRaw)) continue;
+    const label = prevNorm(labelRaw);
+    const colA = cDesc > 0 ? r[0] : null;
+    const colE = cell(r, cAtual), colF = cell(r, cPrev);
+    const semValor = vazio(colE) && vazio(colF);
+
+    if (ehTituloRateio(label)) break;
+
+    if (cUnidCab >= 0 && !unidadesCabecalho && typeof r[cUnidCab] === "number" && r[cUnidCab] > 0) {
+      unidadesCabecalho = Math.round(r[cUnidCab]);
     }
 
-    if (/^sub-?total$/i.test(label) && currentGroupLabel) {
+    let proxCodigo = false;
+    let proxTemValor = false;
+    for (let j = i + 1; j < Math.min(i + 3, rows.length); j++) {
+      const rj = rows[j] || [];
+      if (!vazio(cell(rj, cDesc))) {
+        proxCodigo = codigoItem(rj[0]) || codigoItem(cell(rj, cDesc));
+        proxTemValor = !vazio(cell(rj, cAtual)) || !vazio(cell(rj, cPrev));
+        break;
+      }
+    }
+
+    const prefixoCodNoProprioLabel = /^\d+\s*[-–.)]\s*\S+/.test(label) && !codigoItem(label);
+    const isGroupHeader = semValor && label.length > 2 &&
+      !reSubTotal.test(label) && !reTotalPag.test(label) && !reTotalGeral.test(label) &&
+      (codigoGrupo(colA) || prefixoCodNoProprioLabel || (vazio(colA) && (proxCodigo || proxTemValor)));
+
+    if (isGroupHeader) {
+      currentGroupLabel = limparNomeGrupo(label);
+      itensCompletos.push({ tipo: "grupo", nome: currentGroupLabel });
+      continue;
+    }
+
+    const ehTotalDoGrupoAtual = currentGroupLabel && new RegExp("^total\\s+(de\\s+|do\\s+|da\\s+)?" + currentGroupLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i").test(label);
+    if ((reSubTotal.test(label) || ehTotalDoGrupoAtual) && currentGroupLabel) {
       categories.push({ nome: currentGroupLabel, atual: parseBRNumber(colE), previsto: parseBRNumber(colF) });
       itensCompletos.push({ tipo: "subtotal", nome: "Sub-Total", atualRaw: colE, previstoRaw: colF });
       currentGroupLabel = null;
       continue;
     }
 
-    // Linhas de fechamento fecham qualquer grupo aberto antes (evita duplicar Fundo de Reserva e Total despesas)
-    if (/^total de pagamentos$/i.test(label)) {
+    if (reTotalPag.test(label)) {
       currentGroupLabel = null;
       categories.push({ nome: "Total de pagamentos", atual: parseBRNumber(colE), previsto: parseBRNumber(colF) });
       itensCompletos.push({ tipo: "subtotal", nome: "Total de pagamentos", atualRaw: colE, previstoRaw: colF });
-    } else if (/^(garantidora|inadimpl[êe]ncia)/i.test(label)) {
+    } else if (reGarant.test(label)) {
       currentGroupLabel = null;
+      const suf = sufixoCalculo(r);
+      const proxR = rows[i + 1] || [];
+      const proxLbl = prevNorm(cell(proxR, cDesc));
+      if (!suf && reGarant.test(proxLbl) && sufixoCalculo(proxR)) continue;
       categories.push({ nome: /^garantidora/i.test(label) ? "Garantidora" : "Inadimplência", atual: parseBRNumber(colE), previsto: parseBRNumber(colF) });
-      itensCompletos.push({ tipo: "item", nome: label + sufixoCalculo(r, cDesc), atualRaw: colE, previstoRaw: colF });
-    } else if (/^fundo de reserva/i.test(label) && !semValor) {
+      itensCompletos.push({ tipo: "item", nome: label + suf, atualRaw: colE, previstoRaw: colF });
+    } else if (reFundo.test(label) && !semValor) {
       currentGroupLabel = null;
       categories.push({ nome: "Fundo de Reserva", atual: parseBRNumber(colE), previsto: parseBRNumber(colF) });
-      itensCompletos.push({ tipo: "item", nome: label + sufixoCalculo(r, cDesc), atualRaw: colE, previstoRaw: colF });
-    } else if (/^sub-?total$/i.test(label) && !currentGroupLabel) {
+      itensCompletos.push({ tipo: "item", nome: label + sufixoCalculo(r), atualRaw: colE, previstoRaw: colF });
+    } else if (reSubTotal.test(label) && !currentGroupLabel) {
+      const ult = itensCompletos[itensCompletos.length - 1];
+      if (ult && ult.tipo === "subtotal" && parseBRNumber(ult.atualRaw) === parseBRNumber(colE) && parseBRNumber(ult.previstoRaw) === parseBRNumber(colF)) continue;
       itensCompletos.push({ tipo: "subtotal", nome: "Sub-Total", atualRaw: colE, previstoRaw: colF });
-    } else if (/^total despesas$/i.test(label)) {
+    } else if (reTotalGeral.test(label)) {
       currentGroupLabel = null;
       totalDespesasAtual = parseBRNumber(colE);
       totalDespesasPrevisto = parseBRNumber(colF);
-      itensCompletos.push({ tipo: "subtotal", nome: "Total despesas", atualRaw: colE, previstoRaw: colF });
+      itensCompletos.push({ tipo: "subtotal", nome: label, atualRaw: colE, previstoRaw: colF });
     } else if (currentGroupLabel && !semValor) {
-      itensCompletos.push({ tipo: "item", nome: label + sufixoCalculo(r, cDesc), atualRaw: colE, previstoRaw: colF });
+      const nomeItem = label.replace(/^\d+[\.\-]\d+\s*[-–.)]?\s*/, "").trim() || label;
+      itensCompletos.push({ tipo: "item", nome: nomeItem + sufixoCalculo(r), atualRaw: colE, previstoRaw: colF });
     }
   }
 
-  // ---- Rateio: blocos = título + linha "Fração" + linhas + "Total" (aceita blocos empilhados ou lado a lado) ----
+  // Fallback para total de despesas quando a planilha termina em "Total de pagamentos" ou "Sub-Total" sem linha "Total despesas"
+  if (totalDespesasAtual === null && totalDespesasPrevisto === null) {
+    for (let k = itensCompletos.length - 1; k >= 0; k--) {
+      if (itensCompletos[k].tipo === "subtotal") {
+        totalDespesasAtual = parseBRNumber(itensCompletos[k].atualRaw);
+        totalDespesasPrevisto = parseBRNumber(itensCompletos[k].previstoRaw);
+        break;
+      }
+    }
+  }
+
+  // ---- Rateio: blocos = título + linha cabeçalho ("Fração"/"Rateio"/...) + linhas + "Total" ----
+  const reCabRateio = /^(fra[çc][ãa]o|fra[çc][õo]es|rateio|tipo|categoria|unidade|unidades|bloco|coluna|apartamento|cota|descri[çc][ãa]o|discrimina[çc][ãa]o)$/i;
+
   function lerBloco(startIdx, colTitulo) {
     const colBase = colTitulo !== undefined ? colTitulo : cDesc;
     let headerIdx = -1;
     let cFrac = colBase;
-    for (let i = startIdx + 1; i < Math.min(startIdx + 6, rows.length); i++) {
+    for (let i = startIdx + 1; i < Math.min(startIdx + 7, rows.length); i++) {
       const r = rows[i] || [];
-      for (let c = Math.max(0, colBase - 1); c < Math.min(r.length, colBase + 6); c++) {
-        if (/^fra[çc][ãa]o$/i.test(prevNorm(r[c]))) { headerIdx = i; cFrac = c; break; }
+      for (let c = Math.max(0, colBase - 1); c < Math.min(r.length, colBase + 7); c++) {
+        if (reCabRateio.test(prevNorm(r[c]))) { headerIdx = i; cFrac = c; break; }
       }
       if (headerIdx !== -1) break;
     }
@@ -652,16 +758,16 @@ function parsePrevisao(workbook, abaEscolhida) {
     for (let c = cFrac + 1; c < heads.length; c++) {
       const t = heads[c];
       if (!t && c > cFrac + 1 && colsExtrasRecibo.length + (cTotal >= 0 ? 1 : 0) + (cRecibo >= 0 ? 1 : 0) > 0) break;
-      if (/^fra[çc][ãa]o$/i.test(t)) break;
-      if (/total.*rateio|rateio.*total/i.test(t)) cTotal = c;
+      if (reCabRateio.test(t) && c > cFrac + 1) break;
+      if (/total.*rateio|rateio.*total|^total$/i.test(t)) cTotal = c;
       else if (/^(v\.?\s*total|total\s*unit|valor\s*total|recibo\s*total|valor\s*final)/i.test(t) && cVTotal < 0) cVTotal = c;
-      else if (/^(recibo|cota)/i.test(t) && cRecibo < 0) cRecibo = c;
-      else if (/^(unid|qtd|quant)/i.test(t) && cUnid < 0) cUnid = c;
-      else if (/fundo|garant|taxa|extra/i.test(t)) colsExtrasRecibo.push(c);
+      else if (/^(recibo|valor\s*recibo|cota(\s*base)?|valor\s*boleto|boleto|valor\s*unit[áa]rio|unit[áa]rio|mensalidade)/i.test(t) && cRecibo < 0) cRecibo = c;
+      else if (/^(unid|qtd|quant|qtde)/i.test(t) && cUnid < 0) cUnid = c;
+      else if (/fundo|garant|taxa|extra|adicional/i.test(t)) colsExtrasRecibo.push(c);
     }
     if (cTotal < 0) {
       for (let c = cFrac + 1; c < heads.length; c++) {
-        if (/^fra[çc][ãa]o$/i.test(heads[c])) break;
+        if (reCabRateio.test(heads[c]) && c > cFrac + 1) break;
         if (heads[c]) cTotal = c;
       }
     }
@@ -671,12 +777,12 @@ function parsePrevisao(workbook, abaEscolhida) {
     const itens = [];
     let total = null, reajuste = null, reajusteLabel = null, reajusteIsPercent = false, somaUnidades = 0;
     let fim = headerIdx;
-    for (let i = headerIdx + 1; i < Math.min(headerIdx + 40, rows.length); i++) {
+    for (let i = headerIdx + 1; i < Math.min(headerIdx + 45, rows.length); i++) {
       const nome = cell(rows[i], cFrac);
       if (vazio(nome)) break;
       const nomeTrim = prevNorm(nome);
       fim = i;
-      if (/^total$/i.test(nomeTrim)) { total = parseBRNumber(cell(rows[i], cTotal)); break; }
+      if (/^total\b/i.test(nomeTrim)) { total = parseBRNumber(cell(rows[i], cTotal)); break; }
       let valRecibo = parseBRNumber(cell(rows[i], colUnitPrincipal));
       if (somarExtras && typeof valRecibo === "number") {
         colsExtrasRecibo.forEach((ce) => {
@@ -696,42 +802,64 @@ function parsePrevisao(workbook, abaEscolhida) {
       }
       itens.push({ nome: nomeTrim, recibo: valRecibo, total: valTotal });
     }
-    for (let i = startIdx; i <= Math.min(fim + 1, rows.length - 1) && reajuste === null; i++) {
+    for (let i = startIdx; i <= Math.min(fim + 3, rows.length - 1) && reajuste === null; i++) {
       const r = rows[i] || [];
       for (let c = 0; c < r.length; c++) {
-        if (c === cFrac || typeof r[c] !== "string" || !/^\s*(reajuste|diferen[çc]a)/i.test(r[c])) continue;
-        for (let j = i; j <= Math.min(fim + 2, rows.length - 1); j++) {
+        if (c === cFrac || typeof r[c] !== "string" || !/^\s*(reajuste|percentual|diferen[çc]a|varia[çc][ãa]o)/i.test(r[c])) continue;
+        const ehPct = /reajuste|percentual|varia[çc][ãa]o/i.test(r[c]);
+        for (let j = i; j <= Math.min(fim + 3, rows.length - 1); j++) {
           const v = (rows[j] || [])[c];
-          if (typeof v === "number") { reajuste = v; reajusteLabel = r[c].trim(); reajusteIsPercent = /reajuste/i.test(r[c]); break; }
+          if (typeof v === "number") { reajuste = v; reajusteLabel = r[c].trim(); reajusteIsPercent = ehPct; break; }
+          if (typeof v === "string" && /%/.test(v)) {
+            const n = parseBRNumber(v.replace("%", ""));
+            if (typeof n === "number") { reajuste = n / 100; reajusteLabel = r[c].trim(); reajusteIsPercent = true; break; }
+          }
+        }
+        if (reajuste === null) {
+          for (let k = c + 1; k < Math.min(r.length, c + 4); k++) {
+            const v = r[k];
+            if (typeof v === "number") { reajuste = v; reajusteLabel = r[c].trim(); reajusteIsPercent = ehPct; break; }
+            if (typeof v === "string" && /%/.test(v)) {
+              const n = parseBRNumber(v.replace("%", ""));
+              if (typeof n === "number") { reajuste = n / 100; reajusteLabel = r[c].trim(); reajusteIsPercent = true; break; }
+            }
+          }
         }
         if (reajuste !== null) break;
       }
     }
-    return { itens, total, reajuste, reajusteLabel, reajusteIsPercent, unidades: somaUnidades > 0 ? Math.round(somaUnidades) : null };
+    return {
+      itens,
+      total,
+      reajuste,
+      reajusteLabel,
+      reajusteIsPercent,
+      unidades: somaUnidades > 0 ? Math.round(somaUnidades) : unidadesCabecalho,
+    };
   }
 
-  const ehTituloBlocoRateio = (t) => /^rateio\b|^novo\s+rateio\b|^simula[çc][ãa]o.*rateio|^previs[ãa]o\b.*(-|rateio|cota)/i.test(t);
   const blocos = [];
   for (let i = hdr.row + 1; i < rows.length; i++) {
     const r = rows[i] || [];
     for (let c = 0; c < r.length; c++) {
       const t = prevNorm(r[c]);
-      if (t && ehTituloBlocoRateio(t)) {
+      if (t && ehTituloRateio(t)) {
         const b = lerBloco(i, c);
         if (b && b.itens.length) blocos.push({ titulo: t, idx: i, col: c, bloco: b });
       }
     }
   }
+  const ehTituloPrevisto = (t) => /^previs[ãa]o|previsto|novo\s+rateio|simula|proposto/i.test(t);
   let rateioPrevisto = null;
   for (let k = blocos.length - 1; k >= 0; k--) {
-    if (/^previs[ãa]o|previsto|novo\s+rateio|simula/i.test(blocos[k].titulo)) { rateioPrevisto = blocos[k].bloco; break; }
+    if (ehTituloPrevisto(blocos[k].titulo)) { rateioPrevisto = blocos[k].bloco; break; }
   }
-  const anteriores = blocos.filter((b) => !/^previs[ãa]o|previsto|novo\s+rateio|simula/i.test(b.titulo));
-  const comAtual = anteriores.filter((b) => /atual/i.test(b.titulo));
+  const anteriores = blocos.filter((b) => !ehTituloPrevisto(b.titulo));
+  const comAtual = anteriores.filter((b) => /atual|vigente/i.test(b.titulo));
   const escolhido = comAtual.length ? comAtual[comAtual.length - 1] : anteriores[anteriores.length - 1];
   const rateioAtual = escolhido ? escolhido.bloco : null;
 
-  // Se a planilha trouxer só a tabela do Rateio atual por fração, projeta o Rateio previsto pelo fator de reajuste do orçamento
+  // Se a planilha trouxer só o Rateio atual por fração, projeta o Rateio previsto pelo fator de reajuste do orçamento
   if (rateioAtual && rateioAtual.itens && rateioAtual.itens.length && (!rateioPrevisto || !rateioPrevisto.itens || !rateioPrevisto.itens.length)) {
     if (typeof totalDespesasAtual === "number" && totalDespesasAtual > 0 && typeof totalDespesasPrevisto === "number" && totalDespesasPrevisto > 0) {
       const fator = totalDespesasPrevisto / totalDespesasAtual;
@@ -745,7 +873,7 @@ function parsePrevisao(workbook, abaEscolhida) {
         reajuste: fator - 1,
         reajusteLabel: "Reajuste de",
         reajusteIsPercent: true,
-        unidades: rateioAtual.unidades,
+        unidades: rateioAtual.unidades || unidadesCabecalho,
         projetado: true,
       };
     }
@@ -764,6 +892,7 @@ function parsePrevisao(workbook, abaEscolhida) {
     totalDespesasPrevisto,
     rateioAtual,
     rateioPrevisto,
+    unidadesTotal: (rateioPrevisto && rateioPrevisto.unidades) || (rateioAtual && rateioAtual.unidades) || unidadesCabecalho || null,
   };
 }
 
@@ -792,18 +921,16 @@ function parse16B(raw) {
   const numRe = /-?\(?[\d.]+,\d{2}\)?/g;
 
   for (const line of lines) {
-    const mPer = /^de\s+(\d{1,2}\/\d{1,2}\/\d{4})\s+at\S?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i.exec(line);
+    const mPer = /(?:de\s+|per[íi]odo\s*:?\s*)(\d{1,2}\/\d{1,2}\/\d{4})\s+(?:at[ée]|a)\s+(\d{1,2}\/\d{1,2}\/\d{4})/i.exec(line);
     if (mPer && !periodo) { periodo = "De " + mPer[1] + " até " + mPer[2]; continue; }
-    if (/^conta\b/i.test(line) && /saldo/i.test(line)) { mode = "contas"; continue; }
-    if (/^grupos de saldo/i.test(line)) { mode = "grupos"; continue; }
+    if (/^contas?\b/i.test(line) && /saldo/i.test(line)) { mode = "contas"; continue; }
+    if (/^grupos?\s+de\s+saldo/i.test(line)) { mode = "grupos"; continue; }
     if (/^\(\*\)/.test(line)) continue;
 
     const nums = line.match(numRe);
-    // linha de fechamento com um valor só: "Saldo final 125.510,60"
-    if (nums && nums.length === 1 && /^saldo final\b/i.test(line)) { saldoFinalGeral = parseBRNumber(nums[0]); continue; }
+    if (nums && nums.length === 1 && /^saldo\s+final\b/i.test(line)) { saldoFinalGeral = parseBRNumber(nums[0]); continue; }
     if (!nums || nums.length < 2) continue;
 
-    // nome = tudo antes do primeiro número
     const firstNumIdx = line.search(numRe);
     let nome = line.slice(0, firstNumIdx).trim();
     if (!nome) continue;
@@ -811,7 +938,7 @@ function parse16B(raw) {
     const vals = nums.map(parseBRNumber);
     const entry = { nome, saldoAnt: vals[0], creditos: vals[1], debitos: vals[2], saldoFinal: vals[vals.length - 1] };
 
-    if (/^saldo final$/i.test(nome)) {
+    if (/^saldo\s+final$/i.test(nome)) {
       saldoFinalGeral = entry.saldoFinal;
       continue;
     }
@@ -826,7 +953,6 @@ function parse16B(raw) {
 
   return { contas, grupos, saldoFinalGeral, periodo };
 }
-
 /* ===================== UI: upload handlers, pauta, previews ===================== */
 let PARSED = { a11: null, prev: null, b16: null };
 
